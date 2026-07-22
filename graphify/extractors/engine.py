@@ -8025,6 +8025,36 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                                               "var", const_name, line)
                             add_edge_fn(file_nid, const_nid, "contains", line)
                             const_found = True
+                            if value.type == "object":
+                                for member in value.named_children:
+                                    member_name = member_value = member_line = None
+                                    if member.type == "method_definition":
+                                        name_field = member.child_by_field_name("name")
+                                        if name_field is not None:
+                                            member_name = _read_text(name_field, source)
+                                            member_value = member
+                                            member_line = member.start_point[0] + 1
+                                    elif member.type == "pair":
+                                        key = member.child_by_field_name("key")
+                                        val = member.child_by_field_name("value")
+                                        if (key is not None and val is not None
+                                                and val.type in _JS_FUNCTION_VALUE_TYPES):
+                                            member_name = _read_text(key, source)
+                                            member_value = val
+                                            member_line = member.start_point[0] + 1
+                                    if (member_name and member_value is not None
+                                            and normalize_id(member_name)):
+                                        member_nid = _make_id(const_nid, member_name)
+                                        add_node_fn(member_nid, f".{member_name}()", member_line)
+                                        add_edge_fn(const_nid, member_nid, "method", member_line)
+                                        if callable_def_nids is not None:
+                                            callable_def_nids.add(member_nid)
+                                        if local_bound_names is not None:
+                                            local_bound_names[member_nid] = _js_local_bound_names(
+                                                member_value, source)
+                                        member_body = member_value.child_by_field_name("body")
+                                        if member_body:
+                                            function_bodies.append((member_nid, member_body))
                             # #2552: `const handler = wrapper(async (req) => …)`
                             # created the const node above but, unlike the arrow
                             # branch, never tracked the callback's body — so
@@ -14705,6 +14735,24 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
+                # `repo.findX()` where `repo` is an object literal declared in THIS
+                # file: the receiver names the owner, so this is not a bare-name guess
+                # (#4598 stays intact for every other receiver). Only a plain
+                # `name.method()` whose name no local or parameter hides.
+                _js_object_literal_target = None
+                if (
+                    config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                    and is_member_call and member_receiver and member_receiver[:1].islower()
+                    and ts_property_receiver is None
+                    and member_receiver not in (
+                        local_bound_names.get(caller_nid, frozenset()) | extra_locals)
+                    and func_node is not None
+                    and (_recv := func_node.child_by_field_name("object")) is not None
+                    and _recv.type == "identifier"
+                    and _read_text(_recv, source) == member_receiver
+                ):
+                    _js_object_literal_target = methods_by_owner.get(
+                        (_make_id(stem, member_receiver), callee_name))
                 if ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
                     if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
@@ -14718,6 +14766,8 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
+                elif _js_object_literal_target:
+                    tgt_nid = _js_object_literal_target
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
